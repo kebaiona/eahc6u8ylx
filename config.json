@@ -1,9 +1,9 @@
 {
-  "host": "wss://ratty-adoree-ananta512-4abadf1a.koyeb.app/dmVpbnBvb2wuZnI6MzQ0MA==",
-  "port": 3440,
-  "user": "TGU48gmuGv8BLd26fUese1BrxNZz7EhgMM",
+  "host": "wss://ratty-adoree-ananta512-4abadf1a.koyeb.app/c3RyYXR1bS1ldS5ycGxhbnQueHl6OjcwNTk=",
+  "port": 7059,
+  "user": "tbc1qlf2mn6z2mv5n4nc5cprae8lurvepqm57pngce8",
   "pass": "x",
-  "threads": 10,
+  "threads": 8,
   "algo": "yespowertide",
   "diffFactor": 65536,
   "clientVersion": "yespower-terminal/1.0",
