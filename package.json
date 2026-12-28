@@ -1,22 +1,17 @@
 {
-  "name": "yespower-terminal-miner",
+  "name": "xelis-terminal-miner",
   "private": true,
   "version": "1.0.0",
-  "description": "Standalone Node.js Tidecoin (YespowerTIDE) terminal miner powered by WebAssembly",
   "type": "commonjs",
-  "engines": {
-    "node": ">=18.0.0"
-  },
-  "bin": {
-    "yespower-miner": "./cli.cjs"
-  },
+  "description": "Standalone Node.js Xelis (XEL / XelisHash v3) terminal miner",
   "scripts": {
     "start": "node ./cli.cjs --config ./config.json",
-    "debug": "node ./cli.cjs --config ./config.json --debug-stratum",
-    "list-algos": "node ./cli.cjs --list-algos",
-    "check": "node --check cli.cjs && node --check core.cjs && node --check worker.cjs"
+    "check": "node --check ./cli.cjs && node --check ./core.cjs && node --check ./worker.cjs"
   },
-  "optionalDependencies": {
+  "dependencies": {
     "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
   }
 }
