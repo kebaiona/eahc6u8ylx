@@ -1,391 +1,349 @@
 "use strict";
 
-const fs = require("fs");
 const crypto = require("crypto");
-const { performance } = require("perf_hooks");
+const fs = require("fs");
 const { parentPort, workerData } = require("worker_threads");
+const { performance } = require("perf_hooks");
 
-const BLOCK_WORK_SIZE = 112;
-const EXPECTED_NONCE_OFFSET = 40;
-const HASH_SIZE = 32;
-const U64_MASK = 0xffffffffffffffffn;
-const U64_MAX = 0xffffffffffffffffn;
-const REPORT_INTERVAL_MS = 1000;
-const TARGET_BATCH_MS = 200;
+const {
+    workerIndex = 0,
+    threads = 1,
+    algoId = 0,
+    wasmPath,
+    chunkMs = 75,
+    jobSeqBuffer
+} = workerData || {};
 
-const workerId = Number(workerData && workerData.workerId) || 0;
-const wasmPath = workerData && workerData.wasmPath;
-let batchSize = Math.max(1, Math.min(4096, Number(workerData && workerData.batchSize) || 16));
+const jobSeqView = jobSeqBuffer ? new Int32Array(jobSeqBuffer) : null;
 
+let wasmExports = null;
 let wasmMemory = null;
-let exportsObj = null;
-let workPtr = 0;
+let headerPtr = 0;
 let hashPtr = 0;
 let targetPtr = 0;
-let nonceOffset = EXPECTED_NONCE_OFFSET;
-let mineRangeMode = "loop"; // "u64" | "split" | "loop"
+let outNoncePtr = 0;
 
-let active = false;
+let activeJob = null;
+let activeJobSeq = 0;
+let activeTarget = null;
+let stopped = false;
 let loopScheduled = false;
-let currentJobId = null;
-let currentGeneration = 0;
-let currentTargetBigInt = (1n << 256n) - 1n;
-let currentNonce = 0n;
-let workerPartitionPrefix = BigInt(workerId & 0xffff) << 48n;
 
-let reportWindowHashes = 0;
-let reportWindowStart = performance.now();
+let extraNonce2Counter = BigInt(workerIndex);
+let currentExtraNonce2Hex = "";
+let nextNonce = 0;
+let batchSize = 8;
 
-function be32ToBigInt(bytes, offset = 0) {
-    let v = 0n;
-    for (let i = 0; i < 32; i++) {
-        v = (v << 8n) | BigInt(bytes[offset + i]);
-    }
-    return v;
+let reportStartMs = 0;
+let reportHashes = 0;
+const REPORT_INTERVAL_MS = 500;
+
+function sha256d(buf) {
+    const first = crypto.createHash("sha256").update(buf).digest();
+    return crypto.createHash("sha256").update(first).digest();
 }
 
-function writeU64BE(bytes, offset, value) {
-    let v = BigInt.asUintN(64, value);
-    for (let i = 7; i >= 0; i--) {
-        bytes[offset + i] = Number(v & 0xffn);
-        v >>= 8n;
+function formatExtraNonce2(counter, sizeBytes) {
+    const mask = (1n << BigInt(sizeBytes * 8)) - 1n;
+    const masked = counter & mask;
+    const buf = Buffer.alloc(sizeBytes);
+    let val = masked;
+    for (let i = 0; i < sizeBytes; i++) {
+        buf[i] = Number(val & 0xffn);
+        val >>= 8n;
     }
+    return buf.toString("hex");
 }
 
-function readU64BE(bytes, offset) {
-    let v = 0n;
+function buildHeader80(job, extraNonce2Hex) {
+    const coinbaseHex = `${job.coinb1}${job.extraNonce1}${extraNonce2Hex}${job.coinb2}`;
+    let merkle = sha256d(Buffer.from(coinbaseHex, "hex"));
+
+    const branches = Array.isArray(job.merkleBranch) ? job.merkleBranch : [];
+    for (let i = 0; i < branches.length; i++) {
+        merkle = sha256d(Buffer.concat([merkle, Buffer.from(branches[i], "hex")]));
+    }
+
+    const header = Buffer.alloc(80);
+    header.writeUInt32LE(parseInt(job.version, 16) >>> 0, 0);
     for (let i = 0; i < 8; i++) {
-        v = (v << 8n) | BigInt(bytes[offset + i]);
+        const word = parseInt(job.prevhash.slice(i * 8, i * 8 + 8), 16) >>> 0;
+        header.writeUInt32LE(word, 4 + i * 4);
     }
-    return v;
+    merkle.copy(header, 36);
+    header.writeUInt32LE(parseInt(job.ntime, 16) >>> 0, 68);
+    header.writeUInt32LE(parseInt(job.nbits, 16) >>> 0, 72);
+    header.writeUInt32LE(0, 76);
+    return header;
 }
 
-function randomStartNonce() {
-    // Partition u64 nonce space cleanly across threads (high 16 bits = workerId, low 48 bits = random)
-    // so extra_nonce stays 100% identical to the pool template and threads never collide.
-    const rand = crypto.randomBytes(6);
-    let low48 = 0n;
-    for (let i = 0; i < 6; i++) {
-        low48 = (low48 << 8n) | BigInt(rand[i]);
-    }
-    return (workerPartitionPrefix | low48) & U64_MASK;
-}
-
-function buildImportStubs(wasmModule) {
+function buildFallbackImports(module) {
     const imports = {};
-    const needed = WebAssembly.Module.imports(wasmModule);
-    for (const entry of needed) {
-        if (!imports[entry.module]) imports[entry.module] = {};
-        if (entry.kind === "function") {
-            imports[entry.module][entry.name] = () => 0;
-        } else if (entry.kind === "memory") {
-            imports[entry.module][entry.name] = new WebAssembly.Memory({ initial: 256, maximum: 2048 });
-        } else if (entry.kind === "global") {
-            imports[entry.module][entry.name] = new WebAssembly.Global({ value: "i32", mutable: true }, 0);
-        } else if (entry.kind === "table") {
-            imports[entry.module][entry.name] = new WebAssembly.Table({ initial: 0, element: "anyfunc" });
+    for (const desc of WebAssembly.Module.imports(module)) {
+        if (!imports[desc.module]) {
+            imports[desc.module] = {};
+        }
+        if (desc.kind === "function") {
+            imports[desc.module][desc.name] = () => 0;
+        } else if (desc.kind === "memory") {
+            imports[desc.module][desc.name] = new WebAssembly.Memory({ initial: 16, maximum: 512 });
+        } else if (desc.kind === "global") {
+            imports[desc.module][desc.name] = new WebAssembly.Global({ value: "i32", mutable: true }, 0);
+        } else if (desc.kind === "table") {
+            imports[desc.module][desc.name] = new WebAssembly.Table({ initial: 0, element: "anyfunc" });
         }
     }
     return imports;
 }
 
+function resolveOutNoncePtr(exports, memory, hPtr, digestPtr, tPtr) {
+    if (typeof exports.yp_get_out_nonce_ptr === "function") {
+        return exports.yp_get_out_nonce_ptr() >>> 0;
+    }
+    if (typeof exports.malloc === "function") {
+        const ptr = exports.malloc(4) >>> 0;
+        if (ptr > 0) return ptr;
+    }
+    if (typeof exports._malloc === "function") {
+        const ptr = exports._malloc(4) >>> 0;
+        if (ptr > 0) return ptr;
+    }
+
+    // Fallback: allocate 4 aligned bytes strictly outside [header, hash, target] buffers.
+    const minEnd = Math.max(hPtr + 80, digestPtr + 32, tPtr + 32);
+    const aligned = (minEnd + 3) & ~3;
+    const memLen = memory.buffer.byteLength;
+    if (memLen >= 16 && memLen - 16 >= aligned) {
+        // Prefer end of linear memory to avoid colliding with static BSS buffers right after targetPtr.
+        return (memLen - 16) & ~3;
+    }
+    return aligned;
+}
+
 async function initWasm() {
     if (!wasmPath || !fs.existsSync(wasmPath)) {
-        throw new Error(`WASM binary not found at ${wasmPath}`);
+        throw new Error(`yespower.wasm not found at: ${wasmPath}`);
     }
 
-    const wasmBytes = fs.readFileSync(wasmPath);
-    const wasmModule = await WebAssembly.compile(wasmBytes);
-    const importObj = buildImportStubs(wasmModule);
-    const instance = await WebAssembly.instantiate(wasmModule, importObj);
-    exportsObj = instance.exports;
+    const bytes = fs.readFileSync(wasmPath);
+    const mod = await WebAssembly.compile(bytes);
+    const imports = buildFallbackImports(mod);
+    const instance = await WebAssembly.instantiate(mod, imports);
+    const exports = instance.exports;
 
-    wasmMemory = exportsObj.memory || (importObj.env && importObj.env.memory) || null;
-    if (!wasmMemory) {
-        throw new Error("WASM module does not export 'memory'");
+    wasmExports = exports;
+    wasmMemory = exports.memory || (imports.env && imports.env.memory);
+    if (!(wasmMemory instanceof WebAssembly.Memory)) {
+        throw new Error("yespower.wasm does not export WebAssembly memory.");
     }
 
-    const required = [
-        "xelis_get_work_ptr",
-        "xelis_get_hash_ptr",
-        "xelis_get_target_ptr",
-        "xelis_get_nonce_offset",
-        "xelis_hash_one",
-        "xelis_mine_range",
-        "xelis_get_last_hashes"
-    ];
-    for (const name of required) {
-        if (typeof exportsObj[name] !== "function") {
-            throw new Error(`WASM module missing required export '${name}'`);
+    const requiredFns = ["yp_init", "yp_get_header_ptr", "yp_get_hash_ptr", "yp_get_target_ptr", "yp_mine_range"];
+    for (const name of requiredFns) {
+        if (typeof exports[name] !== "function") {
+            throw new Error(`yespower.wasm is missing required export: ${name}`);
         }
     }
 
-    workPtr = Number(exportsObj.xelis_get_work_ptr());
-    hashPtr = Number(exportsObj.xelis_get_hash_ptr());
-    targetPtr = Number(exportsObj.xelis_get_target_ptr());
-    nonceOffset = Number(exportsObj.xelis_get_nonce_offset());
-
-    if (nonceOffset !== EXPECTED_NONCE_OFFSET) {
-        parentPort.postMessage({
-            type: "warning",
-            message: `WASM reported nonce offset ${nonceOffset} (expected ${EXPECTED_NONCE_OFFSET})`
-        });
+    if (typeof exports._initialize === "function") {
+        exports._initialize();
     }
 
-    // Detect xelis_mine_range calling convention: (start_u64, count) vs (start_lo, start_hi, count).
-    const arity = exportsObj.xelis_mine_range.length;
-    if (arity === 2) {
-        mineRangeMode = "u64";
-    } else if (arity === 3) {
-        mineRangeMode = "split";
-    } else {
-        mineRangeMode = "loop";
-    }
+    const initResult = exports.yp_init(algoId);
+    headerPtr = exports.yp_get_header_ptr() >>> 0;
+    hashPtr = exports.yp_get_hash_ptr() >>> 0;
+    targetPtr = exports.yp_get_target_ptr() >>> 0;
+    outNoncePtr = resolveOutNoncePtr(exports, wasmMemory, headerPtr, hashPtr, targetPtr);
 
     parentPort.postMessage({
         type: "ready",
-        workerId,
-        nonceOffset,
-        mineRangeMode,
-        exports: Object.keys(exportsObj)
+        info: {
+            algoId,
+            initResult,
+            headerPtr,
+            hashPtr,
+            targetPtr,
+            outNoncePtr,
+            memoryBytes: wasmMemory.buffer.byteLength
+        }
     });
 }
 
-function writeJobToWasm(workHex, targetHex) {
+function isJobStale() {
+    if (stopped || !activeJob) return true;
+    if (jobSeqView && Atomics.load(jobSeqView, 0) !== activeJobSeq) return true;
+    return false;
+}
+
+function loadJobHeaderAndTarget() {
+    const en2Size = activeJob.extraNonce2Size || 4;
+    currentExtraNonce2Hex = formatExtraNonce2(extraNonce2Counter, en2Size);
+    const header = buildHeader80(activeJob, currentExtraNonce2Hex);
     const mem = new Uint8Array(wasmMemory.buffer);
-    const workBytes = Buffer.from(workHex, "hex");
-    if (workBytes.length !== BLOCK_WORK_SIZE) {
-        throw new Error(`Expected ${BLOCK_WORK_SIZE}-byte MinerWork, got ${workBytes.length}`);
-    }
-    mem.set(workBytes, workPtr);
-
-    if (targetHex) {
-        writeTargetToWasm(targetHex);
-    }
+    mem.set(header, headerPtr);
+    mem.set(activeTarget, targetPtr);
+    nextNonce = 0;
 }
 
-function writeTargetToWasm(targetHex) {
-    const mem = new Uint8Array(wasmMemory.buffer);
-    const targetBytes = Buffer.from(targetHex, "hex");
-    if (targetBytes.length !== HASH_SIZE) {
-        throw new Error(`Expected ${HASH_SIZE}-byte target, got ${targetBytes.length}`);
-    }
-    mem.set(targetBytes, targetPtr);
-    currentTargetBigInt = be32ToBigInt(targetBytes, 0);
+function scheduleLoop() {
+    if (loopScheduled || stopped || !activeJob || !wasmExports) return;
+    loopScheduled = true;
+    setImmediate(mineStep);
 }
 
-function verifyAndEmitShare(candidateNonce, jobId, generation) {
-    let mem = new Uint8Array(wasmMemory.buffer);
-    const currentBufNonce = readU64BE(mem, workPtr + nonceOffset);
-    let winningNonce = candidateNonce != null ? BigInt.asUintN(64, candidateNonce) : currentBufNonce;
-
-    // Ensure work buffer holds the exact winning nonce and hash buffer matches it.
-    if (winningNonce !== currentBufNonce) {
-        writeU64BE(mem, workPtr + nonceOffset, winningNonce);
-        exportsObj.xelis_hash_one();
-        mem = new Uint8Array(wasmMemory.buffer);
+function reportHashrate(nowMs, force = false) {
+    if (reportStartMs === 0) {
+        reportStartMs = nowMs;
+        return;
     }
-
-    const hashBigInt = be32ToBigInt(mem, hashPtr);
-    if (hashBigInt > currentTargetBigInt) {
-        return false;
+    const elapsed = nowMs - reportStartMs;
+    if (!force && elapsed < REPORT_INTERVAL_MS) return;
+    if (elapsed > 0 && reportHashes > 0) {
+        parentPort.postMessage({
+            type: "hashrate",
+            workerIndex,
+            value: (reportHashes * 1000) / elapsed,
+            hashes: reportHashes,
+            elapsedMs: elapsed
+        });
     }
-
-    const nonceHex = Buffer.from(mem.subarray(workPtr + nonceOffset, workPtr + nonceOffset + 8)).toString("hex");
-    const hashHex = Buffer.from(mem.subarray(hashPtr, hashPtr + HASH_SIZE)).toString("hex");
-    parentPort.postMessage({
-        type: "share",
-        jobId,
-        generation,
-        nonceHex,
-        hashHex
-    });
-    return true;
+    reportStartMs = nowMs;
+    reportHashes = 0;
 }
 
-function interpretMineRangeResult(rawResult, startNonce, count) {
-    if (rawResult === undefined || rawResult === null || rawResult === false) {
-        return { found: false, nonce: null };
-    }
-    if (rawResult === true) {
-        return { found: true, nonce: null };
-    }
-
-    if (typeof rawResult === "bigint") {
-        const u = BigInt.asUintN(64, rawResult);
-        if (u === U64_MAX && startNonce !== U64_MAX) {
-            return { found: false, nonce: null };
-        }
-        // Boolean-style i64 return (0 = not found, 1 = found).
-        if (u === 0n && startNonce !== 0n) {
-            return { found: false, nonce: null };
-        }
-        if (u === 1n && startNonce !== 1n) {
-            return { found: true, nonce: null };
-        }
-        // Winning nonce return inside scanned range.
-        const end = startNonce + BigInt(count);
-        if (u >= startNonce && u < end) {
-            return { found: true, nonce: u };
-        }
-        return { found: false, nonce: null };
-    }
-
-    const num = Number(rawResult);
-    if (num === 0 || num === -1 || !Number.isFinite(num)) {
-        return { found: false, nonce: null };
-    }
-    if (num === 1) {
-        return { found: true, nonce: null };
-    }
-    return { found: false, nonce: null };
-}
-
-function mineBatch() {
+function mineStep() {
     loopScheduled = false;
-    if (!active || !exportsObj || !wasmMemory) return;
+    if (isJobStale()) return;
 
-    const jobId = currentJobId;
-    const generation = currentGeneration;
-    const startNonce = currentNonce;
-    const count = batchSize;
+    // Avoid overflowing uint32 nonce space within one yp_mine_range call.
+    const remaining = 0x100000000 - nextNonce;
+    const count = Math.max(1, Math.min(batchSize, remaining));
+    const startNonce = nextNonce >>> 0;
+
+    // Zero out_nonce scratch slot before calling Wasm.
+    new DataView(wasmMemory.buffer).setUint32(outNoncePtr, 0, true);
 
     const t0 = performance.now();
-    let hashesDone = 0;
-
+    let found = 0;
     try {
-        if (mineRangeMode === "u64") {
-            const res = exportsObj.xelis_mine_range(startNonce, count);
-            const last = Number(exportsObj.xelis_get_last_hashes());
-            hashesDone = Number.isFinite(last) && last > 0 ? last : count;
-
-            const interpreted = interpretMineRangeResult(res, startNonce, count);
-            if (interpreted.found) {
-                verifyAndEmitShare(interpreted.nonce, jobId, generation);
-            }
-        } else if (mineRangeMode === "split") {
-            const lo = Number(startNonce & 0xffffffffn) >>> 0;
-            const hi = Number((startNonce >> 32n) & 0xffffffffn) >>> 0;
-            const res = exportsObj.xelis_mine_range(lo, hi, count);
-            const last = Number(exportsObj.xelis_get_last_hashes());
-            hashesDone = Number.isFinite(last) && last > 0 ? last : count;
-
-            const interpreted = interpretMineRangeResult(res, startNonce, count);
-            if (interpreted.found) {
-                verifyAndEmitShare(interpreted.nonce, jobId, generation);
-            }
-        } else {
-            let mem = new Uint8Array(wasmMemory.buffer);
-            for (let i = 0; i < count; i++) {
-                const n = (startNonce + BigInt(i)) & U64_MASK;
-                writeU64BE(mem, workPtr + nonceOffset, n);
-                exportsObj.xelis_hash_one();
-                mem = new Uint8Array(wasmMemory.buffer);
-                hashesDone += 1;
-                if (be32ToBigInt(mem, hashPtr) <= currentTargetBigInt) {
-                    verifyAndEmitShare(n, jobId, generation);
-                }
-            }
-        }
+        found = wasmExports.yp_mine_range(startNonce, count, outNoncePtr);
     } catch (err) {
         parentPort.postMessage({
             type: "error",
-            fatal: false,
             message: err && err.message ? err.message : String(err)
         });
-        active = false;
         return;
     }
+    const t1 = performance.now();
+    const elapsedMs = Math.max(0.05, t1 - t0);
 
-    // Advance strictly within this worker's 48-bit slice.
-    const nextLow48 = ((startNonce & 0xffffffffffffn) + BigInt(Math.max(1, hashesDone))) & 0xffffffffffffn;
-    currentNonce = workerPartitionPrefix | nextLow48;
-
-    const elapsed = performance.now() - t0;
-    reportWindowHashes += hashesDone;
-
-    // Gentle adaptive batch sizing to keep event loop responsive (~200ms slices).
-    if (elapsed > 0 && hashesDone === count) {
-        const msPerHash = elapsed / hashesDone;
-        if (msPerHash > 0) {
-            const ideal = Math.round(TARGET_BATCH_MS / msPerHash);
-            const clamped = Math.max(1, Math.min(4096, ideal));
-            batchSize = Math.max(1, Math.round((batchSize * 0.7) + (clamped * 0.3)));
+    let hashesDone = count;
+    if (typeof wasmExports.yp_get_last_hashes === "function") {
+        const reported = wasmExports.yp_get_last_hashes() >>> 0;
+        if (reported > 0 && reported <= count) {
+            hashesDone = reported;
         }
     }
 
-    const now = performance.now();
-    const windowElapsed = now - reportWindowStart;
-    if (windowElapsed >= REPORT_INTERVAL_MS) {
-        const hashrate = (reportWindowHashes * 1000) / Math.max(windowElapsed, 1);
-        parentPort.postMessage({
-            type: "hashrate",
-            value: hashrate,
-            hashes: reportWindowHashes,
-            elapsedMs: windowElapsed
-        });
-        reportWindowHashes = 0;
-        reportWindowStart = now;
+    reportHashes += hashesDone;
+
+    // Adapt batch size smoothly toward target chunkMs so job switches & SIGINT stay responsive.
+    const instantRate = hashesDone / elapsedMs; // hashes per ms
+    const desired = Math.round(instantRate * chunkMs);
+    if (Number.isFinite(desired) && desired >= 1) {
+        batchSize = Math.max(1, Math.min(4096, Math.round(batchSize * 0.6 + desired * 0.4)));
     }
 
-    scheduleNextBatch();
-}
+    // Check if superseded before submitting anything.
+    if (isJobStale()) {
+        reportHashrate(t1, true);
+        return;
+    }
 
-function scheduleNextBatch() {
-    if (!active || loopScheduled) return;
-    loopScheduled = true;
-    setImmediate(mineBatch);
+    if (found) {
+        const view = new DataView(wasmMemory.buffer);
+        const winningNonce = view.getUint32(outNoncePtr, true) >>> 0;
+        const nonceHex = winningNonce.toString(16).padStart(8, "0");
+
+        parentPort.postMessage({
+            type: "share",
+            workerIndex,
+            jobSeq: activeJobSeq,
+            jobId: activeJob.jobId,
+            extraNonce2: currentExtraNonce2Hex,
+            ntime: activeJob.ntime,
+            nonce: nonceHex
+        });
+
+        const advance = winningNonce + 1;
+        if (advance >= 0x100000000) {
+            extraNonce2Counter += BigInt(threads);
+            loadJobHeaderAndTarget();
+        } else {
+            nextNonce = advance >>> 0;
+        }
+    } else {
+        const advance = startNonce + count;
+        if (advance >= 0x100000000) {
+            extraNonce2Counter += BigInt(threads);
+            loadJobHeaderAndTarget();
+        } else {
+            nextNonce = advance >>> 0;
+        }
+    }
+
+    reportHashrate(t1, false);
+    scheduleLoop();
 }
 
 parentPort.on("message", (msg) => {
-    if (!msg || typeof msg !== "object" || !exportsObj) return;
-
-    if (msg.type === "job") {
-        try {
-            currentJobId = msg.jobId;
-            currentGeneration = Number(msg.generation) || 0;
-            writeJobToWasm(msg.workHex, msg.targetHex);
-            currentNonce = randomStartNonce();
-            if (!active) {
-                reportWindowHashes = 0;
-                reportWindowStart = performance.now();
-            }
-            active = true;
-            scheduleNextBatch();
-        } catch (err) {
-            parentPort.postMessage({
-                type: "error",
-                fatal: false,
-                message: err && err.message ? err.message : String(err)
-            });
-        }
-        return;
-    }
-
-    if (msg.type === "target") {
-        try {
-            writeTargetToWasm(msg.targetHex);
-        } catch (err) {
-            parentPort.postMessage({
-                type: "error",
-                fatal: false,
-                message: err && err.message ? err.message : String(err)
-            });
-        }
-        return;
-    }
+    if (!msg || typeof msg !== "object") return;
 
     if (msg.type === "stop") {
-        active = false;
-        reportWindowHashes = 0;
-        reportWindowStart = performance.now();
+        stopped = true;
+        activeJob = null;
+        return;
+    }
+
+    if (msg.type === "pause") {
+        activeJob = null;
+        reportHashrate(performance.now(), true);
+        return;
+    }
+
+    if (msg.type === "job") {
+        if (!wasmExports) return;
+        activeJobSeq = msg.jobSeq | 0;
+        activeJob = msg.job;
+        activeTarget = msg.target instanceof Uint8Array
+            ? msg.target
+            : Buffer.from(msg.target);
+
+        if (jobSeqView && Atomics.load(jobSeqView, 0) !== activeJobSeq) {
+            return;
+        }
+
+        // Advance extraNonce2 on every new job so repeated jobIds (e.g. set_extranonce) stay unique.
+        extraNonce2Counter += BigInt(threads);
+        try {
+            loadJobHeaderAndTarget();
+        } catch (err) {
+            parentPort.postMessage({
+                type: "error",
+                message: `Header build failed: ${err && err.message ? err.message : err}`
+            });
+            activeJob = null;
+            return;
+        }
+
+        reportStartMs = performance.now();
+        reportHashes = 0;
+        scheduleLoop();
     }
 });
 
 initWasm().catch((err) => {
     parentPort.postMessage({
         type: "error",
-        fatal: true,
         message: err && err.message ? err.message : String(err)
     });
     process.exit(1);

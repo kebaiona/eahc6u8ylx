@@ -3,136 +3,215 @@
 
 const fs = require("fs");
 const path = require("path");
-const CliMiner = require("./core.cjs");
+const {
+    YespowerMiner,
+    ALGO_LABELS,
+    SUPPORTED_ALGOS,
+    DEFAULT_DIFF_FACTOR,
+    normalizeAlgo,
+    parseEndpoint
+} = require("./core.cjs");
 
 const DEFAULT_CONFIG_PATH = path.resolve(__dirname, "config.json");
 
 function printHelp() {
-    console.log("Xelis (XEL / XelisHash v3) Terminal Miner");
-    console.log("");
-    console.log("Usage: node ./cli.cjs [--config path] [--pool url] [--threads n] [--debug-stratum]");
+    console.log("Usage: node cli.cjs [options]");
     console.log("");
     console.log("Options:");
     console.log(`  --config, -c <path>   Path to JSON config file (default: ${DEFAULT_CONFIG_PATH})`);
-    console.log("  --pool, -p <url>      Override pool (host:port, stratum+tcp://, stratum+ssl://, ws://, wss://)");
-    console.log("  --threads, -t <n>     Override CPU worker thread count");
-    console.log("  --debug-stratum       Log raw Stratum JSON-RPC traffic and proxy status frames");
+    console.log("  --pool, -o <url>      Pool URL (stratum+tcp://host:port, stratum+tls://host:port, wss://..., or host:port)");
+    console.log("  --user, -u <wallet>   Wallet address or wallet.worker");
+    console.log("  --pass, -p <pass>     Pool password (default: x)");
+    console.log("  --threads, -t <n>     Number of CPU worker threads");
+    console.log("  --algo, -a <algo>     Algorithm (default: yespowertide)");
+    console.log(`  --diff-factor <n>     Share difficulty scaling factor (default: ${DEFAULT_DIFF_FACTOR})`);
+    console.log("  --wasm <path>         Path to yespower.wasm");
+    console.log("  --tls                 Enable TLS for direct Stratum TCP connection");
+    console.log("  --debug-stratum       Log raw Stratum TX/RX JSON messages");
+    console.log("  --list-algos          List supported algorithms");
     console.log("  --help, -h            Show this help");
-    console.log("");
-    console.log("Verified live XEL pools (XelisHash v3):");
-    console.log("  HeroMiners : de.xelis.herominers.com:1225 (TCP/TLS, diff 250000)");
-    console.log("  Kryptex    : xel.kryptex.network:7019 (TLS :8019, diff 1048576)");
 }
 
 function parseArgs(argv) {
-    const options = {
+    const opts = {
         configPath: DEFAULT_CONFIG_PATH,
+        configExplicit: false,
         pool: null,
+        user: null,
+        pass: null,
         threads: null,
+        algo: null,
+        diffFactor: null,
+        wasmPath: null,
+        tls: null,
         debugStratum: false,
+        listAlgos: false,
         help: false
+    };
+
+    const requireValue = (flag, idx) => {
+        const val = argv[idx + 1];
+        if (val === undefined) {
+            throw new Error(`${flag} requires a value.`);
+        }
+        return val;
     };
 
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
         if (arg === "--help" || arg === "-h") {
-            options.help = true;
-            continue;
+            opts.help = true;
+        } else if (arg === "--list-algos") {
+            opts.listAlgos = true;
+        } else if (arg === "--debug-stratum") {
+            opts.debugStratum = true;
+        } else if (arg === "--tls" || arg === "--ssl") {
+            opts.tls = true;
+        } else if (arg === "--config" || arg === "-c") {
+            opts.configPath = path.resolve(process.cwd(), requireValue(arg, i));
+            opts.configExplicit = true;
+            i++;
+        } else if (arg === "--pool" || arg === "-o") {
+            opts.pool = requireValue(arg, i);
+            i++;
+        } else if (arg === "--user" || arg === "-u") {
+            opts.user = requireValue(arg, i);
+            i++;
+        } else if (arg === "--pass" || arg === "-p") {
+            opts.pass = requireValue(arg, i);
+            i++;
+        } else if (arg === "--threads" || arg === "-t") {
+            opts.threads = Number(requireValue(arg, i));
+            i++;
+        } else if (arg === "--algo" || arg === "-a") {
+            opts.algo = requireValue(arg, i);
+            i++;
+        } else if (arg === "--diff-factor") {
+            opts.diffFactor = Number(requireValue(arg, i));
+            i++;
+        } else if (arg === "--wasm") {
+            opts.wasmPath = path.resolve(process.cwd(), requireValue(arg, i));
+            i++;
+        } else {
+            throw new Error(`Unknown argument: ${arg}`);
         }
-        if (arg === "--debug-stratum") {
-            options.debugStratum = true;
-            continue;
-        }
-        if (arg === "--config" || arg === "-c") {
-            const value = argv[++i];
-            if (!value) throw new Error("--config requires a file path.");
-            options.configPath = path.resolve(process.cwd(), value);
-            continue;
-        }
-        if (arg === "--pool" || arg === "-p") {
-            const value = argv[++i];
-            if (!value) throw new Error("--pool requires a pool host or URL.");
-            options.pool = value;
-            continue;
-        }
-        if (arg === "--threads" || arg === "-t") {
-            const value = Number(argv[++i]);
-            if (!Number.isFinite(value) || value < 1) {
-                throw new Error("--threads requires a positive integer.");
-            }
-            options.threads = Math.floor(value);
-            continue;
-        }
-        throw new Error(`Unknown argument: ${arg}`);
     }
 
-    return options;
+    return opts;
 }
 
-function readConfig(configPath) {
-    const raw = fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
-    const config = JSON.parse(raw);
-    config._baseDir = path.dirname(configPath);
+function readConfig(opts) {
+    let config = {};
+    if (fs.existsSync(opts.configPath)) {
+        const raw = fs.readFileSync(opts.configPath, "utf8");
+        config = JSON.parse(raw);
+    } else if (opts.configExplicit) {
+        throw new Error(`Config file not found: ${opts.configPath}`);
+    }
+
+    // Apply config aliases
     if (!config.user && config.wallet) config.user = config.wallet;
+    if (!config.user && config.worker) config.user = config.worker;
     if (config.pass == null && config.password != null) config.pass = config.password;
+    if (config.pass == null) config.pass = "x";
     if (config.threads == null && config.workers != null) config.threads = config.workers;
+    if (config.threads == null) config.threads = 1;
     if (!config.algo && config.algorithm) config.algo = config.algorithm;
-    if (!config.host && config.pool) config.host = config.pool;
+    if (!config.algo) config.algo = "yespowertide";
+
+    // Apply CLI overrides
+    if (opts.pool !== null) {
+        config.host = opts.pool;
+        config.proxy = "";
+    }
+    if (opts.user !== null) config.user = opts.user;
+    if (opts.pass !== null) config.pass = opts.pass;
+    if (opts.threads !== null) config.threads = opts.threads;
+    if (opts.algo !== null) config.algo = opts.algo;
+    if (opts.diffFactor !== null) config.diffFactor = opts.diffFactor;
+    if (opts.wasmPath !== null) config.wasmPath = opts.wasmPath;
+    if (opts.tls !== null) config.tls = opts.tls;
+    if (opts.debugStratum) config.debugStratum = true;
+
+    config.algo = normalizeAlgo(config.algo);
     return config;
 }
 
 function validateConfig(config) {
     const missing = [];
-    if (!config.host) missing.push("host");
-    if (!config.user) missing.push("user");
-    if (!Number.isFinite(Number(config.threads)) || Number(config.threads) < 1) missing.push("threads");
-    if (missing.length > 0) {
-        throw new Error(`Missing/invalid required config fields: ${missing.join(", ")}`);
+    if (!config.host) missing.push("host (or --pool)");
+    if (!config.user) missing.push("user (or --user)");
+    if (!Number.isFinite(Number(config.threads)) || Number(config.threads) < 1) {
+        missing.push("threads (must be >= 1)");
     }
+    if (config.diffFactor != null && (!Number.isFinite(Number(config.diffFactor)) || Number(config.diffFactor) <= 0)) {
+        missing.push("diffFactor (must be > 0)");
+    }
+
+    if (missing.length > 0) {
+        throw new Error(`Missing/invalid config fields: ${missing.join(", ")}`);
+    }
+
+    // Validate endpoint format early for friendly error messages.
+    parseEndpoint(config);
 }
 
-function formatHashrate(hashrate) {
-    const value = Number(hashrate) || 0;
-    if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)} MH/s`;
-    if (value >= 1_000) return `${(value / 1_000).toFixed(2)} kH/s`;
-    return `${value.toFixed(2)} H/s`;
+function formatHashrate(value) {
+    const h = Number(value) || 0;
+    if (h >= 1_000_000) return `${(h / 1_000_000).toFixed(2)} MH/s`;
+    if (h >= 1_000) return `${(h / 1_000).toFixed(2)} kH/s`;
+    return `${h.toFixed(1)} H/s`;
 }
 
-function formatDifficulty(diff) {
-    const value = Number(diff) || 0;
-    if (value <= 0) return "0";
-    if (value >= 1) return String(Math.round(value));
-    return value.toPrecision(3);
+function formatDifficulty(value) {
+    const d = Number(value);
+    if (!Number.isFinite(d) || d <= 0) return "--";
+    if (d >= 100) return d.toFixed(1);
+    if (d >= 1) return d.toFixed(2);
+    if (d >= 0.001) return d.toFixed(4);
+    return d.toExponential(2);
 }
 
 function formatUptime(ms) {
-    const totalSec = Math.max(0, Math.floor(ms / 1000));
-    const days = Math.floor(totalSec / 86400);
-    const hours = Math.floor((totalSec % 86400) / 3600);
+    const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const hrs = Math.floor(totalSec / 3600);
     const mins = Math.floor((totalSec % 3600) / 60);
     const secs = totalSec % 60;
-    const hh = String(hours).padStart(2, "0");
-    const mm = String(mins).padStart(2, "0");
-    const ss = String(secs).padStart(2, "0");
-    return days > 0 ? `${days}d ${hh}:${mm}:${ss}` : `${hh}:${mm}:${ss}`;
+    return [hrs, mins, secs].map((n) => String(n).padStart(2, "0")).join(":");
 }
 
-function createLine(state) {
-    const up = formatUptime(Date.now() - state.startedAt);
-    return `${state.status} | ${formatHashrate(state.hashrate)} | Diff: ${formatDifficulty(state.difficulty)} | A: ${state.accepted} | R: ${state.rejected} | Up: ${up}`;
+function formatStatusLine(state) {
+    return `${state.status} | ${formatHashrate(state.hashrate)} | Diff: ${formatDifficulty(state.difficulty)} | A: ${state.accepted} | R: ${state.rejected} | Up: ${formatUptime(state.uptimeMs)}`;
+}
+
+function checkTidecoinAddressWarning(algo, user) {
+    if (algo !== "yespowertide") return null;
+    const addr = String(user || "").split(".")[0].trim();
+    if (!addr) return null;
+    if (/YOUR_TIDECOIN_WALLET/i.test(addr)) {
+        return "Config uses placeholder wallet address. Replace config.user with your Tidecoin (tbc1q... or E...) address before real mining.";
+    }
+    if (!/^tbc1[0-9a-z]+$/i.test(addr) && !/^[ET][1-9A-HJ-NP-Za-km-z]{25,35}$/.test(addr)) {
+        return `Address "${addr}" does not match Tidecoin formats (Bech32 "tbc1q...", legacy "E...", or script "T..."). Pools reject "tdc1..." addresses.`;
+    }
+    return null;
 }
 
 function main() {
-    const options = parseArgs(process.argv.slice(2));
-    if (options.help) {
+    const opts = parseArgs(process.argv.slice(2));
+    if (opts.help) {
         printHelp();
         return;
     }
+    if (opts.listAlgos) {
+        console.log("Supported algorithms:");
+        for (const algo of SUPPORTED_ALGOS) {
+            console.log(`- ${algo}: ${ALGO_LABELS[algo]}`);
+        }
+        return;
+    }
 
-    const config = readConfig(options.configPath);
-    if (options.pool) config.host = options.pool;
-    if (options.threads != null) config.threads = options.threads;
-    if (options.debugStratum) config.debugStratum = true;
+    const config = readConfig(opts);
     validateConfig(config);
 
     const alphaRaw = Number(config.hashrateSmoothing);
@@ -146,13 +225,13 @@ function main() {
     const state = {
         status: "Idle",
         hashrate: 0,
-        difficulty: 0,
+        difficulty: null,
         accepted: 0,
         rejected: 0,
-        startedAt: Date.now()
+        uptimeMs: 0
     };
 
-    const miner = new CliMiner(config);
+    const miner = new YespowerMiner(config);
     let lastLineLength = 0;
     let isShuttingDown = false;
     let outputBroken = false;
@@ -160,9 +239,9 @@ function main() {
     let lastNonZeroAt = 0;
     let lastHashrateUpdateAt = 0;
 
-    function updateDisplayHashrate(rawValue) {
+    function updateHashrate(rawVal) {
         const now = Date.now();
-        const raw = Number(rawValue) || 0;
+        const raw = Number(rawVal) || 0;
         lastHashrateUpdateAt = now;
 
         if (raw > 0) {
@@ -177,7 +256,7 @@ function main() {
             smoothedHashrate = (hashrateSmoothing * raw) + ((1 - hashrateSmoothing) * smoothedHashrate);
         }
 
-        if (raw === 0 && smoothedHashrate < 0.01) {
+        if (raw === 0 && smoothedHashrate < 0.5) {
             smoothedHashrate = 0;
         }
         state.hashrate = smoothedHashrate;
@@ -203,15 +282,15 @@ function main() {
 
     function render() {
         if (outputBroken) return;
-        if (smoothedHashrate > 0) {
-            const idleMs = Date.now() - lastHashrateUpdateAt;
-            if (idleMs > hashrateHoldMs) {
-                smoothedHashrate *= 0.97;
-                if (smoothedHashrate < 0.01) smoothedHashrate = 0;
-                state.hashrate = smoothedHashrate;
-            }
+        state.uptimeMs = miner.startedAt > 0 ? Math.max(0, Date.now() - miner.startedAt) : 0;
+
+        if (smoothedHashrate > 0 && (Date.now() - lastHashrateUpdateAt) > hashrateHoldMs) {
+            smoothedHashrate *= 0.96;
+            if (smoothedHashrate < 0.5) smoothedHashrate = 0;
+            state.hashrate = smoothedHashrate;
         }
-        const line = createLine(state);
+
+        const line = formatStatusLine(state);
         const padded = line.padEnd(Math.max(lastLineLength, line.length), " ");
         safeWrite(`\r${padded}`);
         lastLineLength = line.length;
@@ -222,7 +301,7 @@ function main() {
             console.log(message);
             return;
         }
-        const clear = " ".repeat(lastLineLength || 0);
+        const clear = " ".repeat(lastLineLength);
         safeWrite(`\r${clear}\r`);
         console.log(message);
     }
@@ -245,32 +324,46 @@ function main() {
         state.status = status;
     });
 
-    miner.on("hashrate", (value) => {
-        updateDisplayHashrate(value);
-    });
-
-    miner.on("difficulty", (diff) => {
-        state.difficulty = Number(diff) || 0;
-    });
-
     miner.on("stats", (stats) => {
-        state.accepted = Number(stats.accepted) || 0;
-        state.rejected = Number(stats.rejected) || 0;
-        if (stats.difficulty != null) state.difficulty = Number(stats.difficulty) || 0;
-        if (stats.hashrate != null) updateDisplayHashrate(stats.hashrate);
+        state.accepted = stats.accepted;
+        state.rejected = stats.rejected;
+        state.difficulty = stats.difficulty;
+        state.uptimeMs = stats.uptimeMs;
+        updateHashrate(stats.hashrate);
     });
 
-    miner.on("warning", (message) => {
-        log(`[warn] ${message}`);
+    miner.on("accepted", ({ count, share }) => {
+        log(`[share] Accepted (#${count}) job=${share && share.jobId} nonce=${share && share.nonce}`);
+    });
+
+    miner.on("rejected", ({ count, reason, share }) => {
+        log(`[share] Rejected (#${count}) job=${share && share.jobId} nonce=${share && share.nonce} reason=${reason}`);
+    });
+
+    miner.on("worker_ready", ({ workerIndex, info }) => {
+        if (config.debugStratum) {
+            log(`[wasm] Worker #${workerIndex} ready ${JSON.stringify(info)}`);
+        }
+    });
+
+    miner.on("subscribe", ({ extraNonce1, extraNonce2Size }) => {
+        log(`[stratum] Subscribed (extranonce1=${extraNonce1}, extranonce2Size=${extraNonce2Size})`);
+    });
+
+    miner.on("authorize", ({ user }) => {
+        log(`[stratum] Authorized as ${user}`);
+    });
+
+    miner.on("pool_message", (text) => {
+        log(`[pool] ${text}`);
+    });
+
+    miner.on("debug", (line) => {
+        log(`[debug] ${line}`);
     });
 
     miner.on("error", (err) => {
-        const message = err && err.message ? err.message : String(err);
-        log(`[error] ${message}`);
-    });
-
-    miner.on("stratum_debug", (line) => {
-        log(`[stratum] ${line}`);
+        log(`[error] ${err && err.message ? err.message : String(err)}`);
     });
 
     miner.on("close", () => {
@@ -285,11 +378,18 @@ function main() {
         }
     });
 
-    const poolDisplay = miner.endpoint.mode === "ws"
-        ? miner.endpoint.url
-        : `${miner.endpoint.mode}://${miner.endpoint.host}:${miner.endpoint.port}`;
-    log(`[info] Starting Xelis (XEL / XelisHash v3) miner -> ${poolDisplay}`);
-    log(`[info] Threads: ${miner.threads} | Worker: ${miner.workerName} | Config: ${options.configPath}`);
+    const ep = miner.endpoint;
+    const targetDesc = ep.mode === "ws"
+        ? ep.url
+        : `${ep.tls ? "stratum+tls" : "stratum+tcp"}://${ep.host}:${ep.port}`;
+    log(`[info] Yespower Terminal Miner | algo=${config.algo} | threads=${miner.threads} | diffFactor=${miner.diffFactor}`);
+    log(`[info] Pool: ${targetDesc}`);
+    log(`[info] Wasm: ${miner.wasmPath}`);
+
+    const addrWarning = checkTidecoinAddressWarning(config.algo, miner.user);
+    if (addrWarning) {
+        log(`[warn] ${addrWarning}`);
+    }
 
     miner.start();
     render();
@@ -301,7 +401,6 @@ function main() {
 try {
     main();
 } catch (err) {
-    const message = err && err.message ? err.message : String(err);
-    console.error(`[fatal] ${message}`);
+    console.error(`[fatal] ${err && err.message ? err.message : String(err)}`);
     process.exit(1);
 }
